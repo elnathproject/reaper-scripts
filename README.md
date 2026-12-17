@@ -9,8 +9,9 @@ Lua ReaScripts for [REAPER](https://www.reaper.fm/) by Elnath Project. Each scri
 | [DeleteItemsWithConfirmation](DeleteItemsWithConfirmation/) | Deletes the selected items, but asks for confirmation when more than one is selected. Meant to replace the Delete key. |
 | [MultiSelectionIndicator](MultiSelectionIndicator/) | Lights up its toolbar button whenever two or more items are selected. |
 | [SelectedItemsCounter](SelectedItemsCounter/) | A small dockable window showing how many items are selected; it turns red from two items up. |
+| [CreateDuckedReverbBus](CreateDuckedReverbBus/) | Creates a reverb bus with ducking from the selected tracks: the reverb is pushed down when the sources play loud and opens up in the quiet passages. |
 
-The scripts currently in the repository address one problem: REAPER doesn't show how many items are selected, and it doesn't warn you before deleting or trimming several of them at once. On a small laptop screen it is easy to think one item is selected when there are more, and to delete or trim all of them. The three scripts work independently: install one, two or all three.
+The first three scripts address one problem: REAPER doesn't show how many items are selected, and it doesn't warn you before deleting or trimming several of them at once. On a small laptop screen it is easy to think one item is selected when there are more, and to delete or trim all of them. The three scripts work independently: install one, two or all three.
 
 ## Installation
 
