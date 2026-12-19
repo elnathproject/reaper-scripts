@@ -1,5 +1,8 @@
 -- @description Spectral Align: align two items with the same content by comparing their spectrograms
--- @version 1.0
+-- @version 1.1
+-- @changelog
+--   Aligns any number of selected items to one reference, chosen from a menu.
+--   Items with nothing in common with the reference are skipped and listed.
 -- @author Elnath Project
 -- @license GPL-3.0-or-later
 -- @about
@@ -421,34 +424,7 @@ end
 local function fmt_s(x) return string.format("%+.4f s", x) end
 local function fmt_ms(x) return string.format("%.2f ms", x * 1000) end
 
-local function main()
-  if r.CountSelectedMediaItems(0) ~= 2 then
-    msg("Select exactly two audio items: the reference and the item to align.")
-    return
-  end
-  local items = { r.GetSelectedMediaItem(0, 0), r.GetSelectedMediaItem(0, 1) }
-  for _, it in ipairs(items) do
-    local take = r.GetActiveTake(it)
-    if not take or r.TakeIsMIDI(take) then
-      msg("Both items must be audio items.")
-      return
-    end
-  end
-
-  local answer = r.ShowMessageBox(
-    "Which item is the reference? It will not move.\n\n" ..
-    "Yes:  " .. item_label(items[1]) .. "\n" ..
-    "No:   " .. item_label(items[2]),
-    TITLE, 3)
-  if answer == 2 then return end                 -- Cancel
-  local ref, mov = items[1], items[2]
-  if answer == 7 then ref, mov = items[2], items[1] end
-
-  local takeA, takeB = r.GetActiveTake(ref), r.GetActiveTake(mov)
-  local posA = r.GetMediaItemInfo_Value(ref, "D_POSITION")
-  local lenA = r.GetMediaItemInfo_Value(ref, "D_LENGTH")
-  local lenB = r.GetMediaItemInfo_Value(mov, "D_LENGTH")
-
+local function project_srate()
   local sr = FINE_SR
   if sr <= 0 then
     -- PROJECT_SRATE is 0 when the project does not force its own rate:
@@ -459,29 +435,55 @@ local function main()
       sr = tonumber(dev) or 48000
     end
   end
+  return sr
+end
 
-  -- Stage 1
-  local fa, eA, na = spectrogram(takeA, lenA)
-  local fb, eB, nb = spectrogram(takeB, lenB)
-  if na < 40 or nb < 40 then
-    msg("The items are too short to be analysed (at least 4 seconds each).")
-    return
+-- Reference chosen from a menu at the mouse position.
+local function choose_reference(items)
+  local entries = { "#Reference (does not move)", "" }
+  for _, it in ipairs(items) do
+    entries[#entries + 1] = item_label(it):gsub("[|]", "/")
   end
-  local klag, conf = spectral_offset(fa, na, fb, nb)
+  local mx, my = r.GetMousePosition()
+  gfx.init(TITLE, 0, 0, 0, mx, my)
+  gfx.x, gfx.y = 0, 0
+  local choice = gfx.showmenu(table.concat(entries, "|"))
+  gfx.quit()
+  -- entries 1 and 2 are the title and the separator: the title counts,
+  -- the separator does not
+  if choice < 2 then return nil end
+  return choice - 1
+end
+
+-- Analyses the item `mov` against the reference. `A` holds the reference:
+-- take, length, spectrogram. Returns a result table; res.skip is set when
+-- the item shares nothing usable with the reference.
+local function analyse(A, mov, sr)
+  local res = { item = mov, label = item_label(mov) }
+  local takeB = r.GetActiveTake(mov)
+  local lenB = r.GetMediaItemInfo_Value(mov, "D_LENGTH")
+  res.take, res.len = takeB, lenB
+
+  local fb, eB, nb = spectrogram(takeB, lenB)
+  if nb < 40 then
+    res.skip = "too short to be analysed (at least 4 seconds)"
+    return res
+  end
+  local klag, conf = spectral_offset(A.f, A.n, fb, nb)
   if not klag then
-    msg("No offset fits within the search limit (MAX_OFFSET_S).")
-    return
+    res.skip = "no offset within the search limit (MAX_OFFSET_S)"
+    return res
   end
   local coarse = klag * HOP_S
 
-  -- Stage 2 and 3: excerpts of B where both items have audio, chosen
-  -- where B is loudest, near the start, the middle and the end.
+  -- Excerpts of B where both items have audio, chosen where B is
+  -- loudest, near the start, the middle and the end.
   local margin = FINE_RANGE_S + 0.05
   local zlo = math.max(0, -coarse + margin)
-  local zhi = math.min(lenB, lenA - coarse - margin) - FINE_WINDOW_S
+  local zhi = math.min(lenB, A.len - coarse - margin) - FINE_WINDOW_S
   if zhi <= zlo then
-    msg("The two items overlap too little to be compared.")
-    return
+    res.skip = "nothing in common with the reference"
+    return res
   end
   local wf = math.max(1, math.floor(FINE_WINDOW_S / HOP_S))
   local preE = { [0] = 0 }
@@ -496,7 +498,6 @@ local function main()
     end
     return math.max(t0, math.min(t1, (bestf - 1) * HOP_S))
   end
-
   local starts = {}
   local span = zhi - zlo
   if span >= 4.5 * FINE_WINDOW_S then
@@ -508,7 +509,7 @@ local function main()
     starts[1] = loudest(zlo, zhi)
   end
 
-  local rdA, rdB = open_reader(takeA), open_reader(takeB)
+  local rdA, rdB = open_reader(A.take), open_reader(takeB)
   local pts = {}
   for _, tb in ipairs(starts) do
     local lag, rho = fine_offset(rdA, rdB, sr, tb, coarse)
@@ -519,8 +520,8 @@ local function main()
   close_reader(rdA)
   close_reader(rdB)
   if #pts == 0 then
-    msg("The item to align is silent where the two items overlap.")
-    return
+    res.skip = "silent where it overlaps the reference"
+    return res
   end
 
   -- Polarity and correlation strength
@@ -529,15 +530,18 @@ local function main()
     if p.rho < 0 then neg = neg + 1 end
     minabs = math.min(minabs, math.abs(p.rho))
   end
-  local inverted = neg * 2 > #pts
+  res.inverted = neg * 2 > #pts
 
   -- Drift: straight line through the measurements
   local offset = pts[1].lag
-  local drift_rate, drift_ok, linear = 0, false, true
+  local mid = pts[1].lag
+  local linear = true
+  res.drift = 0
   if #pts >= 3 then
     local lags = { pts[1].lag, pts[2].lag, pts[3].lag }
     table.sort(lags)
     offset = lags[2]                             -- median
+    mid = pts[2].lag
     local mt, ml = 0, 0
     for _, p in ipairs(pts) do mt = mt + p.t; ml = ml + p.lag end
     mt, ml = mt / #pts, ml / #pts
@@ -554,78 +558,204 @@ local function main()
     if resid > DRIFT_TOL_S then
       linear = false
     elseif math.abs(d * lenB) >= DRIFT_MIN_S then
-      drift_rate = d
-      drift_ok = true
-      offset = ml - d * mt                       -- offset at the item start
+      res.drift = d
+      res.drift_offset = ml - d * mt             -- offset at the item start
     end
   end
+  res.offset = offset           -- used without drift correction
+  if res.drift ~= 0 then res.offset = mid end    -- aligned at the middle
 
-  local uncertain = conf < CONFIDENCE_MIN or minabs < CORR_MIN or not linear
-
-  -- Questions
-  local newpos = posA + offset
-  if uncertain then
-    local why = {}
-    if conf < CONFIDENCE_MIN then
-      why[#why + 1] = string.format("- the spectrogram match is not clear-cut (confidence %.2f, needs %.2f)", conf, CONFIDENCE_MIN)
-    end
-    if minabs < CORR_MIN then
-      why[#why + 1] = string.format("- the waveforms correlate weakly (%.2f, needs %.2f)", minabs, CORR_MIN)
-    end
-    if not linear then
-      why[#why + 1] = "- the offset changes irregularly along the item (an edit or a dropout in one recording?)"
-    end
-    local a = r.ShowMessageBox(
-      "Offset found: " .. fmt_s(offset) .. "\n\nThe result is uncertain:\n" ..
-      table.concat(why, "\n") .. "\n\nMove the item anyway?", TITLE, 4)
-    if a ~= 6 then return end
+  -- Weak on both counts: the item most likely has nothing in common
+  -- with the reference.
+  if conf < CONFIDENCE_MIN and minabs < CORR_MIN then
+    res.skip = string.format("no clear match with the reference (confidence %.2f, correlation %.2f)", conf, minabs)
+    return res
   end
-
-  local do_invert = false
-  if inverted then
-    do_invert = r.ShowMessageBox(
-      "The item to align has inverted polarity compared with the reference.\n\n" ..
-      "Invert its polarity?", TITLE, 4) == 6
+  local why = {}
+  if conf < CONFIDENCE_MIN then
+    why[#why + 1] = string.format("the spectrogram match is not clear-cut (confidence %.2f, needs %.2f)", conf, CONFIDENCE_MIN)
   end
-
-  local do_drift = false
-  if drift_ok then
-    do_drift = r.ShowMessageBox(
-      string.format("The clocks of the two recordings drift: %s over %.1f minutes (%.1f ppm).\n\n" ..
-        "Correct it by changing the playback rate of the item to align?\n" ..
-        "(Pure resampling: pitch is not preserved, so no stretching artefacts.\n" ..
-        "At this rate the pitch change is inaudible.)",
-        fmt_ms(math.abs(drift_rate * lenB)), lenB / 60, drift_rate * 1e6),
-      TITLE, 4) == 6
-    if not do_drift then
-      newpos = posA + pts[2].lag                 -- best single offset: the middle
-    end
+  if minabs < CORR_MIN then
+    why[#why + 1] = string.format("the waveforms correlate weakly (%.2f, needs %.2f)", minabs, CORR_MIN)
   end
+  if not linear then
+    why[#why + 1] = "the offset changes irregularly along the item (an edit or a dropout in one recording?)"
+  end
+  res.why = why
+  res.uncertain = #why > 0
+  return res
+end
 
-  if newpos < 0 then
-    msg("The aligned item would start before the beginning of the project (" ..
-        fmt_s(newpos) .. "). Move both items to the right and run the script again.")
+local function drift_text(res)
+  return string.format("%s over %.1f minutes (%.1f ppm)",
+    fmt_ms(math.abs(res.drift * res.len)), res.len / 60, res.drift * 1e6)
+end
+
+local function main()
+  local n = r.CountSelectedMediaItems(0)
+  if n < 2 then
+    msg("Select at least two audio items: the reference and the items to align to it.")
     return
   end
+  local items = {}
+  for i = 0, n - 1 do
+    local it = r.GetSelectedMediaItem(0, i)
+    local take = r.GetActiveTake(it)
+    if not take or r.TakeIsMIDI(take) then
+      msg("All selected items must be audio items.")
+      return
+    end
+    items[#items + 1] = it
+  end
+
+  local choice = choose_reference(items)
+  if not choice then return end
+  local ref = items[choice]
+  local others = {}
+  for i, it in ipairs(items) do
+    if i ~= choice then others[#others + 1] = it end
+  end
+
+  local A = { take = r.GetActiveTake(ref) }
+  A.len = r.GetMediaItemInfo_Value(ref, "D_LENGTH")
+  local posA = r.GetMediaItemInfo_Value(ref, "D_POSITION")
+  A.f, A.e, A.n = spectrogram(A.take, A.len)
+  if A.n < 40 then
+    msg("The reference is too short to be analysed (at least 4 seconds).")
+    return
+  end
+  local sr = project_srate()
+
+  local results = {}
+  for _, it in ipairs(others) do
+    results[#results + 1] = analyse(A, it, sr)
+  end
+
+  -- Decisions: res.move, res.invert, res.fix_drift
+  if #results == 1 then
+    -- Two items: one question at a time.
+    local res = results[1]
+    if res.skip then
+      msg("The item to align was not moved: " .. res.skip .. ".")
+      return
+    end
+    res.move = true
+    if res.uncertain then
+      res.move = r.ShowMessageBox(
+        "Offset found: " .. fmt_s(res.offset) .. "\n\nThe result is uncertain:\n- " ..
+        table.concat(res.why, "\n- ") .. "\n\nMove the item anyway?", TITLE, 4) == 6
+      if not res.move then return end
+    end
+    if res.inverted then
+      res.invert = r.ShowMessageBox(
+        "The item to align has inverted polarity compared with the reference.\n\n" ..
+        "Invert its polarity?", TITLE, 4) == 6
+    end
+    if res.drift ~= 0 then
+      res.fix_drift = r.ShowMessageBox(
+        "The clocks of the two recordings drift: " .. drift_text(res) .. ".\n\n" ..
+        "Correct it by changing the playback rate of the item to align?\n" ..
+        "(Pure resampling: pitch is not preserved, so no stretching artefacts.\n" ..
+        "At this rate the pitch change is inaudible.)", TITLE, 4) == 6
+    end
+  else
+    -- More items: one summary, then one question per kind of correction.
+    local lines, unc, inv, dri = {}, {}, {}, {}
+    for _, res in ipairs(results) do
+      local s
+      if res.skip then
+        s = "- " .. res.label .. ": skipped, " .. res.skip
+      else
+        s = "- " .. res.label .. ": " .. fmt_s(res.offset)
+        local notes = {}
+        if res.uncertain then
+          notes[#notes + 1] = "uncertain: " .. table.concat(res.why, "; ")
+          unc[#unc + 1] = res
+        end
+        if res.inverted then notes[#notes + 1] = "inverted polarity"; inv[#inv + 1] = res end
+        if res.drift ~= 0 then notes[#notes + 1] = "drift " .. drift_text(res); dri[#dri + 1] = res end
+        if #notes > 0 then s = s .. " (" .. table.concat(notes, ", ") .. ")" end
+        res.move = not res.uncertain
+      end
+      lines[#lines + 1] = s
+    end
+    local go = r.ShowMessageBox(
+      "Reference: " .. item_label(ref) .. "\n\nOffsets found:\n" ..
+      table.concat(lines, "\n") .. "\n\nContinue?", TITLE, 1)
+    if go ~= 1 then return end
+
+    local function names(list)
+      local t = {}
+      for _, res in ipairs(list) do t[#t + 1] = "- " .. res.label end
+      return table.concat(t, "\n")
+    end
+    if #unc > 0 then
+      local yes = r.ShowMessageBox(
+        "The result is uncertain for:\n" .. names(unc) .. "\n\nMove these items too?", TITLE, 4) == 6
+      for _, res in ipairs(unc) do res.move = yes end
+    end
+    local inv_m, dri_m = {}, {}
+    for _, res in ipairs(inv) do if res.move then inv_m[#inv_m + 1] = res end end
+    for _, res in ipairs(dri) do if res.move then dri_m[#dri_m + 1] = res end end
+    if #inv_m > 0 then
+      local yes = r.ShowMessageBox(
+        "Inverted polarity compared with the reference:\n" .. names(inv_m) ..
+        "\n\nInvert the polarity of these items?", TITLE, 4) == 6
+      for _, res in ipairs(inv_m) do res.invert = yes end
+    end
+    if #dri_m > 0 then
+      local yes = r.ShowMessageBox(
+        "Clock drift compared with the reference:\n" .. names(dri_m) ..
+        "\n\nCorrect it by changing the playback rate of these items?\n" ..
+        "(Pure resampling: pitch is not preserved, so no stretching artefacts.\n" ..
+        "At these rates the pitch change is inaudible.)", TITLE, 4) == 6
+      for _, res in ipairs(dri_m) do res.fix_drift = yes end
+    end
+  end
+
+  -- New positions; refuse to start before the project start
+  local moved = {}
+  for _, res in ipairs(results) do
+    if res.move then
+      local off = res.fix_drift and res.drift_offset or res.offset
+      res.newpos = posA + off
+      if res.newpos < 0 then
+        msg(res.label .. " would start before the beginning of the project (" ..
+            fmt_s(res.newpos) .. "). Move all items to the right and run the script again.")
+        return
+      end
+      moved[#moved + 1] = res
+    end
+  end
+  if #moved == 0 then return end
 
   -- Apply
-  local oldpos = r.GetMediaItemInfo_Value(mov, "D_POSITION")
   r.Undo_BeginBlock()
   r.PreventUIRefresh(1)
-  r.SetMediaItemInfo_Value(mov, "D_POSITION", newpos)
-  if do_drift then
-    local rate = r.GetMediaItemTakeInfo_Value(takeB, "D_PLAYRATE")
-    r.SetMediaItemTakeInfo_Value(takeB, "B_PPITCH", 0)
-    r.SetMediaItemTakeInfo_Value(takeB, "D_PLAYRATE", rate / (1 + drift_rate))
-    r.SetMediaItemInfo_Value(mov, "D_LENGTH", lenB * (1 + drift_rate))
-  end
-  if do_invert then
-    local vol = r.GetMediaItemTakeInfo_Value(takeB, "D_VOL")
-    r.SetMediaItemTakeInfo_Value(takeB, "D_VOL", -vol)
+  for _, res in ipairs(moved) do
+    local it, take = res.item, res.take
+    res.oldpos = r.GetMediaItemInfo_Value(it, "D_POSITION")
+    r.SetMediaItemInfo_Value(it, "D_POSITION", res.newpos)
+    if res.fix_drift then
+      local rate = r.GetMediaItemTakeInfo_Value(take, "D_PLAYRATE")
+      r.SetMediaItemTakeInfo_Value(take, "B_PPITCH", 0)
+      r.SetMediaItemTakeInfo_Value(take, "D_PLAYRATE", rate / (1 + res.drift))
+      r.SetMediaItemInfo_Value(it, "D_LENGTH", res.len * (1 + res.drift))
+    end
+    if res.invert then
+      local vol = r.GetMediaItemTakeInfo_Value(take, "D_VOL")
+      r.SetMediaItemTakeInfo_Value(take, "D_VOL", -vol)
+    end
   end
   r.PreventUIRefresh(-1)
   r.UpdateArrange()
-  r.Undo_EndBlock("Spectral Align: item moved by " .. fmt_s(newpos - oldpos), -1)
+  local label
+  if #moved == 1 then
+    label = "Spectral Align: item moved by " .. fmt_s(moved[1].newpos - moved[1].oldpos)
+  else
+    label = string.format("Spectral Align: %d items aligned", #moved)
+  end
+  r.Undo_EndBlock(label, -1)
 end
 
 main()

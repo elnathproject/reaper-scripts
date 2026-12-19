@@ -1,26 +1,32 @@
 # SpectralAlign
 
-Aligns two audio items that contain the same event, the way the audio sync of DaVinci Resolve or Premiere Pro does: a field recorder and the camera audio, two microphones of the same performance, a backup recorder. The offset can be of any size, from a few samples to several minutes. The script compares the spectrograms of the two items, then refines the result on the waveform to the sample. It also checks the polarity and the clock drift between the two recordings.
+Aligns audio items that contain the same event, the way the audio sync of DaVinci Resolve or Premiere Pro does: a field recorder and the camera audio, two microphones of the same performance, a backup recorder. The offset can be of any size, from a few samples to several minutes. The script compares the spectrogram of each item with that of a reference item, then refines the result on the waveform to the sample. It also checks the polarity and the clock drift between the recordings.
 
 Tools such as Phase Align work on a few milliseconds at most: they correct the phase between microphones that are already in sync. SpectralAlign is meant for the step before, when the two recordings are seconds or minutes apart.
 
 ## What the script does
 
-Select **exactly two audio items** and run the script.
+Select **two or more audio items**, on any tracks, and run the script.
 
-1. It asks which item is the **reference**. The reference never moves; the other item is moved to match it. The dialog shows the take name and the track number of both items: **Yes** picks the first one, **No** the second, **Cancel** stops.
+1. A menu at the mouse position lists the selected items (take name and track number): pick the **reference**. The reference never moves; every other selected item is aligned to it, each one compared with the reference on its own. Click outside the menu to stop.
 2. **Spectrogram stage.** It analyses both items in 24 frequency bands between 150 Hz and 5 kHz, one frame every 100 ms, and compares the two spectrograms over their whole length. Each band is normalised and slow level changes are removed, so differences in gain, equalisation and microphone placement matter little. This finds the offset to within a fraction of a frame.
 3. **Waveform stage.** Around that offset (±0.3 s) it cross-correlates two-second excerpts of the waveforms at the project sample rate, which gives the offset to the sample.
 4. **Polarity and drift.** The waveform stage is repeated near the start, the middle and the end of the item, choosing the loudest excerpt in each part. If the correlation is negative, one recording has inverted polarity. If the offset changes steadily from start to end, the clocks of the two recorders drift.
-5. It moves the item. Everything is a single undo step, named after the distance the item was moved.
+5. It moves the items. Everything is a single undo step.
 
 The magnitude spectrogram of a signal and of its inverted copy are identical, so the spectrogram stage finds the offset whatever the polarity. Polarity can only be read on the waveform, which is why it is detected in the second stage.
 
+## Items with nothing in common with the reference
+
+An item can only be aligned if it recorded at least a few seconds of the same event as the reference; where the items sit in the project does not matter. When both the spectrogram match and the waveform correlation are weak, the item most likely shares nothing with the reference: the script leaves it where it is and says so. To align it, run the script again on that item and another one it does share audio with, choosing that one as the reference. For example, with A, B and C where C has nothing in common with A: align B and C to A, then select B and C and run the script again with B as the reference.
+
 ## Questions the script may ask
 
-- **Uncertain result.** When the spectrogram match is not clear-cut, the waveforms correlate weakly, or the offset changes irregularly along the item, the script shows the offset and the reasons and asks whether to move the item anyway. When the result is clear it moves the item without asking.
-- **Inverted polarity.** It offers to invert the polarity of the item it moves.
-- **Clock drift.** It shows the drift (in milliseconds over the length of the item and in parts per million) and offers to correct it by changing the playback rate of the item it moves. The correction is plain resampling: "Preserve pitch" is turned off for that take, so no time-stretch algorithm is involved; at these rates the pitch change is far below audibility. If you decline, the item is aligned at its middle, so the error is split between start and end.
+With two items the script asks one question at a time. With more items it first shows a summary (offset of each item, skipped items and why, uncertain results, polarity, drift), then asks once for each kind of correction, for all the items concerned together.
+
+- **Uncertain result.** When one of the checks is weak (the spectrogram match is not clear-cut, or the waveforms correlate weakly) or the offset changes irregularly along the item, the script shows the offset and the reasons and asks whether to move the item anyway. When the result is clear it moves the item without asking.
+- **Inverted polarity.** It offers to invert the polarity of the items it moves.
+- **Clock drift.** It shows the drift (in milliseconds over the length of the item and in parts per million) and offers to correct it by changing the playback rate of the items it moves. The correction is plain resampling: "Preserve pitch" is turned off for that take, so no time-stretch algorithm is involved; at these rates the pitch change is far below audibility. If you decline, the item is aligned at its middle, so the error is split between start and end.
 
 An irregular offset usually means that one of the recordings has a cut or a dropout. In that case split the item at the cut and align the parts separately.
 
@@ -46,16 +52,16 @@ The settings at the top of the script can be changed with any text editor. The d
 
 ## Notes
 
-- **Speed.** The analysis runs inside REAPER's Lua interpreter and REAPER does not respond while it works. In tests with simulated audio the script took about 1 second for items of two or three minutes and 2 seconds for items of six minutes; it grows roughly in proportion to the length, so an hour of audio takes a few tens of seconds.
+- **Speed.** The analysis runs inside REAPER's Lua interpreter and REAPER does not respond while it works. In tests with simulated audio the script took about 1 second for two items of two or three minutes, 2 seconds for two items of six minutes and 4 seconds for four items of three to five minutes; it grows roughly in proportion to the length, so an hour of audio takes a few tens of seconds.
 - **What is compared.** The script reads each take through REAPER's audio accessor, from the start of the item to its end, mixing stereo takes to mono. Whether take FX and the take polarity switch reach the accessor has not been checked yet: if a take already has its polarity inverted, check the polarity question against what you hear.
-- **Overlap.** The two items must have at least a few seconds of the same event in common: at least half of the shorter item has to overlap the other.
+- **Overlap.** In the spectrogram stage at least half of the shorter of the two (reference or item) has to overlap the other.
 - **Before the project start.** If the aligned item would start before 0, the script stops and says so. Move both items to the right and run it again.
-- **Other items do not follow.** Only the selected item moves, even if it is grouped with others (for example with its video). Move the rest by hand, or group the items after aligning them.
+- **Unselected items do not follow.** Only the selected items move, even if they are grouped with others (for example with its video). Move the rest by hand, or group the items after aligning them.
 - **Microphone distance.** Two microphones at different distances from the source receive it at different times, and the script aligns them as they are. For close miking, finish with a phase alignment tool if you want the microphones in phase.
 
 ## Compatibility
 
-Written for REAPER 6 and 7. The script uses only REAPER's built-in API (audio accessors), with no extensions: SWS, js_ReaScriptAPI and ReaImGui are not needed. It was tested outside REAPER, in Lua 5.4 against a simulated REAPER API with synthetic speech-like recordings: offsets of up to a minute in both directions, different equalisation, reverberation and noise, inverted polarity, 40 ppm clock drift, and two unrelated items. It has not yet been tested inside REAPER.
+Written for REAPER 6 and 7. The script uses only REAPER's built-in API (audio accessors), with no extensions: SWS, js_ReaScriptAPI and ReaImGui are not needed. It was tested outside REAPER, in Lua 5.4 against a simulated REAPER API with synthetic speech-like recordings: offsets of up to a minute in both directions, different equalisation, reverberation and noise, inverted polarity, 30 and 40 ppm clock drift, unrelated items, and four items aligned to one reference. It has not yet been tested inside REAPER, so the reference menu (drawn with REAPER's `gfx.showmenu`) has not been seen on screen yet.
 
 ## License
 
