@@ -10,7 +10,7 @@ Lua ReaScripts for [REAPER](https://www.reaper.fm/) by Elnath Project. Each scri
 | [MultiSelectionIndicator](MultiSelectionIndicator/) | Lights up its toolbar button whenever two or more items are selected. |
 | [SelectedItemsCounter](SelectedItemsCounter/) | A small dockable window showing how many items are selected; it turns red from two items up. |
 | [CreateDuckedReverbBus](CreateDuckedReverbBus/) | Creates a reverb bus with ducking from the selected tracks: the reverb is pushed down when the sources play loud and opens up in the quiet passages. |
-| [SpectralAlign](SpectralAlign/) | Aligns the selected items to a reference item chosen from a menu, when they contain the same event (for example a field recorder, the camera audio and a lavalier), by comparing their spectrograms, then refines each offset to the sample on the waveform. Detects inverted polarity and clock drift and offers to correct them; items with nothing in common with the reference are skipped. |
+| [SpectralAlign](SpectralAlign/) | Aligns the selected items to a reference item when they contain the same event (for example a field recorder, the camera audio and a lavalier), by comparing their spectrograms, then refines each offset to the sample on the waveform. A window previews offset, polarity and clock drift of every item before anything moves; items with nothing in common with the reference are skipped. |
 
 The first three scripts address one problem: REAPER doesn't show how many items are selected, and it doesn't warn you before deleting or trimming several of them at once. On a small laptop screen it is easy to think one item is selected when there are more, and to delete or trim all of them. The three scripts work independently: install one, two or all three.
 

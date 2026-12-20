@@ -1,26 +1,30 @@
--- @description Spectral Align: align two items with the same content by comparing their spectrograms
--- @version 1.1
+-- @description Spectral Align: align items with the same content by comparing their spectrograms
+-- @version 1.2
 -- @changelog
---   Aligns any number of selected items to one reference, chosen from a menu.
---   Items with nothing in common with the reference are skipped and listed.
+--   A window replaces the dialogs: options as checkboxes, a table that
+--   previews offset, confidence, correlation, polarity and drift of every
+--   item, one checkbox per row, Calculate and Apply buttons.
+--   Clock drift is measured at up to eight points and reported only when
+--   they follow a straight line; offsets that wander (sources at different
+--   distances, as with drum overheads) are no longer taken for drift.
+--   Items recorded in the same pass as the reference are not checked for drift.
 -- @author Elnath Project
 -- @license GPL-3.0-or-later
 -- @about
---   Select two audio items that contain the same event (for example a field
---   recorder and a camera, or two microphones of the same performance) and
---   run the script. It asks which item is the reference, which stays where
---   it is, then moves the other one so that the two are in sync.
+--   Select two or more audio items that contain the same event (a field
+--   recorder, a camera, a lavalier, two microphones of the same
+--   performance) and run the script. A window lists them: choose the
+--   reference, which stays where it is, press Calculate to preview the
+--   offset of every other item, then Apply to move the checked ones.
 --
 --   The search works in three stages:
---     1. band spectrograms of both items, compared over the whole length
---        (finds offsets of any size, to about one analysis hop);
+--     1. band spectrograms of each item and of the reference, compared over
+--        the whole length (finds offsets of any size, to about one hop);
 --     2. waveform cross-correlation around that offset, at the project
 --        sample rate (sample accuracy);
---     3. the waveform stage is repeated near the start, the middle and the
---        end of the item, to detect polarity inversion and clock drift.
---   If the polarity is inverted or the clocks drift, the script offers to
---   fix it. It asks for confirmation before moving only when the match is
---   uncertain. Everything is a single undo step.
+--     3. the waveform stage is repeated at up to eight points along the
+--        item, to detect polarity inversion and clock drift.
+--   Only REAPER's own API is used: no extension is needed.
 
 --[[
   Copyright (C) 2026 Elnath Project
@@ -43,7 +47,7 @@
 -- Settings
 ------------------------------------------------------------------------
 
--- Largest offset to search, in seconds. 0 = no limit (the whole length).
+-- Default of the Max offset field, in seconds. 0 = no limit.
 local MAX_OFFSET_S   = 0
 
 -- Frequency band used by the spectrogram comparison. Leaving out the low
@@ -67,15 +71,19 @@ local FINE_RANGE_S   = 0.3      -- search range around the spectrogram offset
 -- Thresholds.
 local CONFIDENCE_MIN = 1.5      -- best peak / second peak of the spectrogram match
 local CORR_MIN       = 0.2      -- waveform correlation (0..1) below which the match is uncertain
+local DRIFT_POINTS   = 8        -- measurement points along the item
 local DRIFT_MIN_S    = 0.0005   -- total drift over the item below which it is ignored
-local DRIFT_TOL_S    = 0.002    -- largest departure of the three measurements from a straight line
+local DRIFT_LINEARITY = 0.9     -- share of the offset variation a straight line must explain
+local DRIFT_TOL_S    = 0.0002   -- largest departure of a measurement from that line,
+local DRIFT_TOL_REL  = 0.1      -- or this share of the total drift, if larger
+local DRIFT_STEP_NOISE_S = 0.00003 -- measurement noise allowed on each step between points
+local JUMP_TOL_S     = 0.02     -- offsets differing more than this: edit or dropout
 
 ------------------------------------------------------------------------
 
 local TITLE = "Spectral Align"
 local r = reaper
 
-local function msg(s) r.ShowMessageBox(s, TITLE, 0) end
 
 ------------------------------------------------------------------------
 -- FFT (iterative radix 2, in place, 1-based arrays)
@@ -309,7 +317,7 @@ end
 
 -- Lag (in frames, fractional) such that frame n of B matches frame n + lag
 -- of A, with the confidence ratio.
-local function spectral_offset(fa, na, fb, nb)
+local function spectral_offset(fa, na, fb, nb, max_offset)
   local M = next_pow2(na + nb)
   local S_re, S_im = {}, {}
   for i = 1, M do S_re[i] = 0; S_im[i] = 0 end
@@ -318,14 +326,14 @@ local function spectral_offset(fa, na, fb, nb)
   end
   local c = xcorr_finish(S_re, S_im, M)
 
-  -- allowed lags: enough overlap, and within MAX_OFFSET_S
+  -- allowed lags: enough overlap, and within max_offset
   local min_overlap = math.max(30, math.floor(0.5 * math.min(na, nb)))
   local function value(k)          -- k = lag in frames
     if k >= 0 then return c[k + 1] else return c[M + k + 1] end
   end
   local kmin, kmax = -(nb - min_overlap), na - min_overlap
-  if MAX_OFFSET_S > 0 then
-    local lim = math.floor(MAX_OFFSET_S / HOP_S)
+  if max_offset and max_offset > 0 then
+    local lim = math.floor(max_offset / HOP_S)
     kmin = math.max(kmin, -lim)
     kmax = math.min(kmax, lim)
   end
@@ -409,7 +417,7 @@ local function fine_offset(rdA, rdB, sr, tb, lag)
 end
 
 ------------------------------------------------------------------------
--- Main
+-- Analysis of one item against the reference
 ------------------------------------------------------------------------
 
 local function item_label(item)
@@ -418,7 +426,7 @@ local function item_label(item)
   local tr = r.GetMediaItem_Track(item)
   local tnum = math.floor(r.GetMediaTrackInfo_Value(tr, "IP_TRACKNUMBER"))
   if name == "" then name = "(unnamed)" end
-  return string.format("\"%s\" (track %d)", name, tnum)
+  return string.format("%d: %s", tnum, name)
 end
 
 local function fmt_s(x) return string.format("%+.4f s", x) end
@@ -438,46 +446,45 @@ local function project_srate()
   return sr
 end
 
--- Reference chosen from a menu at the mouse position.
-local function choose_reference(items)
-  local entries = { "#Reference (does not move)", "" }
-  for _, it in ipairs(items) do
-    entries[#entries + 1] = item_label(it):gsub("[|]", "/")
-  end
-  local mx, my = r.GetMousePosition()
-  gfx.init(TITLE, 0, 0, 0, mx, my)
-  gfx.x, gfx.y = 0, 0
-  local choice = gfx.showmenu(table.concat(entries, "|"))
-  gfx.quit()
-  -- entries 1 and 2 are the title and the separator: the title counts,
-  -- the separator does not
-  if choice < 2 then return nil end
-  return choice - 1
+-- Reference data: take, position, length, spectrogram.
+local function analyse_reference(item)
+  local A = { item = item, take = r.GetActiveTake(item) }
+  A.pos = r.GetMediaItemInfo_Value(item, "D_POSITION")
+  A.len = r.GetMediaItemInfo_Value(item, "D_LENGTH")
+  A.f, A.e, A.n = spectrogram(A.take, A.len)
+  return A
 end
 
--- Analyses the item `mov` against the reference. `A` holds the reference:
--- take, length, spectrogram. Returns a result table; res.skip is set when
--- the item shares nothing usable with the reference.
-local function analyse(A, mov, sr)
-  local res = { item = mov, label = item_label(mov) }
+-- Compares item `mov` with the reference A. Returns a result table:
+--   skip        reason the item cannot be aligned (nothing else is set)
+--   offset      offset to apply without drift correction (seconds)
+--   drift       drift rate (0 when none); drift_offset: offset at the item
+--               start when the drift is corrected
+--   drift_state "steady", "none", "irregular", "same pass", "too short"
+--   inverted    polarity inverted compared with the reference
+--   uncertain   true when a check is weak; why: list of reasons
+local function analyse(A, mov, sr, max_offset)
+  local res = {}
   local takeB = r.GetActiveTake(mov)
   local lenB = r.GetMediaItemInfo_Value(mov, "D_LENGTH")
-  res.take, res.len = takeB, lenB
+  local posB = r.GetMediaItemInfo_Value(mov, "D_POSITION")
+  res.len = lenB
 
   local fb, eB, nb = spectrogram(takeB, lenB)
   if nb < 40 then
-    res.skip = "too short to be analysed (at least 4 seconds)"
+    res.skip = "too short (at least 4 s)"
     return res
   end
-  local klag, conf = spectral_offset(A.f, A.n, fb, nb)
+  local klag, conf = spectral_offset(A.f, A.n, fb, nb, max_offset)
   if not klag then
-    res.skip = "no offset within the search limit (MAX_OFFSET_S)"
+    res.skip = "no offset within the Max offset limit"
     return res
   end
   local coarse = klag * HOP_S
+  res.conf = conf
 
-  -- Excerpts of B where both items have audio, chosen where B is
-  -- loudest, near the start, the middle and the end.
+  -- Excerpts of B where both items have audio: the span is cut into
+  -- equal parts and the loudest excerpt of each part is measured.
   local margin = FINE_RANGE_S + 0.05
   local zlo = math.max(0, -coarse + margin)
   local zhi = math.min(lenB, A.len - coarse - margin) - FINE_WINDOW_S
@@ -498,12 +505,13 @@ local function analyse(A, mov, sr)
     end
     return math.max(t0, math.min(t1, (bestf - 1) * HOP_S))
   end
-  local starts = {}
   local span = zhi - zlo
-  if span >= 4.5 * FINE_WINDOW_S then
-    local third = span / 3
-    for i = 0, 2 do
-      starts[#starts + 1] = loudest(zlo + i * third, zlo + (i + 1) * third)
+  local npts = math.min(DRIFT_POINTS, math.floor(span / (1.5 * FINE_WINDOW_S)))
+  local starts = {}
+  if npts >= 4 then
+    local part = span / npts
+    for i = 0, npts - 1 do
+      starts[#starts + 1] = loudest(zlo + i * part, zlo + (i + 1) * part)
     end
   else
     starts[1] = loudest(zlo, zhi)
@@ -524,238 +532,588 @@ local function analyse(A, mov, sr)
     return res
   end
 
-  -- Polarity and correlation strength
-  local neg, minabs = 0, math.huge
+  -- Polarity and correlation strength (median of the measurements, so
+  -- that one quiet excerpt does not decide)
+  local neg, abs = 0, {}
   for _, p in ipairs(pts) do
     if p.rho < 0 then neg = neg + 1 end
-    minabs = math.min(minabs, math.abs(p.rho))
+    abs[#abs + 1] = math.abs(p.rho)
   end
+  table.sort(abs)
+  local corr = abs[(#abs + 1) // 2]
+  res.corr = corr
   res.inverted = neg * 2 > #pts
 
-  -- Drift: straight line through the measurements
-  local offset = pts[1].lag
-  local mid = pts[1].lag
-  local linear = true
+  -- Offset: median of the measurements
+  local lags = {}
+  for _, p in ipairs(pts) do lags[#lags + 1] = p.lag end
+  table.sort(lags)
+  local n = #lags
+  local median = (n % 2 == 1) and lags[(n + 1) // 2] or 0.5 * (lags[n // 2] + lags[n // 2 + 1])
+  res.offset = median
   res.drift = 0
-  if #pts >= 3 then
-    local lags = { pts[1].lag, pts[2].lag, pts[3].lag }
-    table.sort(lags)
-    offset = lags[2]                             -- median
-    mid = pts[2].lag
+
+  -- Drift: straight line through the measurements. A real clock drift
+  -- gives a steady trend; offsets that wander up and down come from
+  -- sources at different distances from the microphones (a drum kit, an
+  -- ensemble) and are not a drift.
+  local jump = false
+  if math.abs(posB - A.pos) < 0.001 and math.abs(lenB - A.len) < 0.001 then
+    res.drift_state = "same pass"
+  elseif #pts < 4 then
+    res.drift_state = "too short"
+  else
     local mt, ml = 0, 0
     for _, p in ipairs(pts) do mt = mt + p.t; ml = ml + p.lag end
     mt, ml = mt / #pts, ml / #pts
-    local sxy, sxx = 0, 0
+    local sxy, sxx, syy = 0, 0, 0
     for _, p in ipairs(pts) do
       sxy = sxy + (p.t - mt) * (p.lag - ml)
       sxx = sxx + (p.t - mt) ^ 2
+      syy = syy + (p.lag - ml) ^ 2
     end
     local d = (sxx > 0) and sxy / sxx or 0
     local resid = 0
     for _, p in ipairs(pts) do
       resid = math.max(resid, math.abs(p.lag - (ml + d * (p.t - mt))))
     end
-    if resid > DRIFT_TOL_S then
-      linear = false
-    elseif math.abs(d * lenB) >= DRIFT_MIN_S then
+    local r2 = (syy > 0) and (sxy * sxy) / (sxx * syy) or 0
+    local total = math.abs(d * lenB)
+    -- A clock drift advances at every step; offsets that stay put and then
+    -- jump (one source dominating, then another) are not a drift.
+    local steps_ok = true
+    for k = 2, #pts do
+      local step = pts[k].lag - pts[k - 1].lag
+      local expected = d * (pts[k].t - pts[k - 1].t)
+      if math.abs(step - expected) > DRIFT_STEP_NOISE_S
+         and step * (d >= 0 and 1 or -1) < 0.25 * math.abs(expected) then
+        steps_ok = false
+      end
+    end
+    if lags[n] - lags[1] > JUMP_TOL_S then
+      jump = true
+      res.drift_state = "irregular"
+    elseif total < DRIFT_MIN_S then
+      res.drift_state = "none"
+    elseif steps_ok and r2 >= DRIFT_LINEARITY
+           and resid <= math.max(DRIFT_TOL_S, DRIFT_TOL_REL * total) then
+      res.drift_state = "steady"
       res.drift = d
       res.drift_offset = ml - d * mt             -- offset at the item start
+      -- without correction the item is aligned at its middle
+      res.offset = ml + d * (lenB / 2 - mt)
+    else
+      res.drift_state = "irregular"
     end
+    res.spread = lags[n] - lags[1]
+    res.resid, res.r2 = resid, r2
   end
-  res.offset = offset           -- used without drift correction
-  if res.drift ~= 0 then res.offset = mid end    -- aligned at the middle
+  res.points = pts
 
-  -- Weak on both counts: the item most likely has nothing in common
-  -- with the reference.
-  if conf < CONFIDENCE_MIN and minabs < CORR_MIN then
-    res.skip = string.format("no clear match with the reference (confidence %.2f, correlation %.2f)", conf, minabs)
+  -- Weak on both counts: most likely nothing in common with the reference.
+  if conf < CONFIDENCE_MIN and corr < CORR_MIN then
+    res.skip = string.format("no clear match (confidence %.2f, correlation %.2f)", conf, corr)
     return res
   end
   local why = {}
   if conf < CONFIDENCE_MIN then
-    why[#why + 1] = string.format("the spectrogram match is not clear-cut (confidence %.2f, needs %.2f)", conf, CONFIDENCE_MIN)
+    why[#why + 1] = string.format("spectrogram match not clear-cut (%.2f)", conf)
   end
-  if minabs < CORR_MIN then
-    why[#why + 1] = string.format("the waveforms correlate weakly (%.2f, needs %.2f)", minabs, CORR_MIN)
+  if corr < CORR_MIN then
+    why[#why + 1] = string.format("weak waveform correlation (%.2f)", corr)
   end
-  if not linear then
-    why[#why + 1] = "the offset changes irregularly along the item (an edit or a dropout in one recording?)"
+  if jump then
+    why[#why + 1] = string.format("offset jumps by %s along the item (edit or dropout?)", fmt_ms(res.spread))
   end
   res.why = why
   res.uncertain = #why > 0
   return res
 end
 
-local function drift_text(res)
-  return string.format("%s over %.1f minutes (%.1f ppm)",
-    fmt_ms(math.abs(res.drift * res.len)), res.len / 60, res.drift * 1e6)
+------------------------------------------------------------------------
+-- Window
+------------------------------------------------------------------------
+
+local EXT = "ElnathProject_SpectralAlign"
+
+local ui = {
+  rows = {},            -- { item, label, include, res }
+  ref = 1,
+  opt_polarity = r.GetExtState(EXT, "polarity") ~= "0",
+  opt_drift = r.GetExtState(EXT, "drift") ~= "0",
+  max_offset = MAX_OFFSET_S,
+  status = "",
+  job = nil,            -- analysis in progress
+  scroll = 0,
+  hot = {},             -- clickable areas of the last frame
+  prev_cap = 0,
+}
+
+local function clear_results()
+  for _, row in ipairs(ui.rows) do row.res = nil; row.include = false; row.applied = false end
 end
 
-local function main()
-  local n = r.CountSelectedMediaItems(0)
-  if n < 2 then
-    msg("Select at least two audio items: the reference and the items to align to it.")
-    return
-  end
-  local items = {}
-  for i = 0, n - 1 do
+local function load_selection()
+  ui.rows = {}
+  for i = 0, r.CountSelectedMediaItems(0) - 1 do
     local it = r.GetSelectedMediaItem(0, i)
     local take = r.GetActiveTake(it)
-    if not take or r.TakeIsMIDI(take) then
-      msg("All selected items must be audio items.")
+    if take and not r.TakeIsMIDI(take) then
+      ui.rows[#ui.rows + 1] = { item = it, label = item_label(it), include = false }
+    end
+  end
+  ui.ref = 1
+  ui.scroll = 0
+  if #ui.rows < 2 then
+    ui.status = "Select at least two audio items, then press Refresh list."
+  else
+    ui.status = "Click the Role cell of a row to choose the reference, then press Calculate."
+  end
+end
+
+local function valid(item)
+  return r.ValidatePtr2(0, item, "MediaItem*")
+end
+
+local function start_job()
+  if #ui.rows < 2 then return end
+  for _, row in ipairs(ui.rows) do
+    if not valid(row.item) then
+      ui.status = "An item of the list no longer exists: press Refresh list."
       return
     end
-    items[#items + 1] = it
   end
+  clear_results()
+  ui.job = { step = 0, sr = project_srate() }
+  ui.status = "Analysing the reference..."
+end
 
-  local choice = choose_reference(items)
-  if not choice then return end
-  local ref = items[choice]
-  local others = {}
-  for i, it in ipairs(items) do
-    if i ~= choice then others[#others + 1] = it end
+-- One step per frame, so that the window shows the progress.
+local function run_job_step()
+  local job = ui.job
+  if job.step == 0 then
+    job.A = analyse_reference(ui.rows[ui.ref].item)
+    if job.A.n < 40 then
+      ui.job = nil
+      ui.status = "The reference is too short to be analysed (at least 4 s)."
+      return
+    end
+    job.step = 1
+  else
+    local i = job.step
+    if i ~= ui.ref then
+      local row = ui.rows[i]
+      local ok, res = pcall(analyse, job.A, row.item, job.sr, ui.max_offset)
+      if not ok then res = { skip = "error: " .. tostring(res) } end
+      row.res = res
+      row.include = not res.skip and not res.uncertain
+    end
+    job.step = i + 1
   end
+  -- status for the next step
+  local nxt = job.step
+  if nxt == ui.ref then nxt = nxt + 1 end
+  if nxt > #ui.rows then
+    ui.job = nil
+    local ok, unc, skip = 0, 0, 0
+    for i, row in ipairs(ui.rows) do
+      if i ~= ui.ref and row.res then
+        if row.res.skip then skip = skip + 1
+        elseif row.res.uncertain then unc = unc + 1
+        else ok = ok + 1 end
+      end
+    end
+    ui.status = string.format("Done: %d OK, %d uncertain, %d skipped. Check the rows to move, then press Apply.", ok, unc, skip)
+  else
+    if job.step ~= nxt then job.step = nxt end
+    ui.status = string.format("Analysing %s ...", ui.rows[nxt].label)
+  end
+end
 
-  local A = { take = r.GetActiveTake(ref) }
-  A.len = r.GetMediaItemInfo_Value(ref, "D_LENGTH")
-  local posA = r.GetMediaItemInfo_Value(ref, "D_POSITION")
-  A.f, A.e, A.n = spectrogram(A.take, A.len)
-  if A.n < 40 then
-    msg("The reference is too short to be analysed (at least 4 seconds).")
+local function apply()
+  local A = ui.rows[ui.ref]
+  if not valid(A.item) then
+    ui.status = "The reference no longer exists: press Refresh list."
     return
   end
-  local sr = project_srate()
-
-  local results = {}
-  for _, it in ipairs(others) do
-    results[#results + 1] = analyse(A, it, sr)
-  end
-
-  -- Decisions: res.move, res.invert, res.fix_drift
-  if #results == 1 then
-    -- Two items: one question at a time.
-    local res = results[1]
-    if res.skip then
-      msg("The item to align was not moved: " .. res.skip .. ".")
-      return
-    end
-    res.move = true
-    if res.uncertain then
-      res.move = r.ShowMessageBox(
-        "Offset found: " .. fmt_s(res.offset) .. "\n\nThe result is uncertain:\n- " ..
-        table.concat(res.why, "\n- ") .. "\n\nMove the item anyway?", TITLE, 4) == 6
-      if not res.move then return end
-    end
-    if res.inverted then
-      res.invert = r.ShowMessageBox(
-        "The item to align has inverted polarity compared with the reference.\n\n" ..
-        "Invert its polarity?", TITLE, 4) == 6
-    end
-    if res.drift ~= 0 then
-      res.fix_drift = r.ShowMessageBox(
-        "The clocks of the two recordings drift: " .. drift_text(res) .. ".\n\n" ..
-        "Correct it by changing the playback rate of the item to align?\n" ..
-        "(Pure resampling: pitch is not preserved, so no stretching artefacts.\n" ..
-        "At this rate the pitch change is inaudible.)", TITLE, 4) == 6
-    end
-  else
-    -- More items: one summary, then one question per kind of correction.
-    local lines, unc, inv, dri = {}, {}, {}, {}
-    for _, res in ipairs(results) do
-      local s
-      if res.skip then
-        s = "- " .. res.label .. ": skipped, " .. res.skip
-      else
-        s = "- " .. res.label .. ": " .. fmt_s(res.offset)
-        local notes = {}
-        if res.uncertain then
-          notes[#notes + 1] = "uncertain: " .. table.concat(res.why, "; ")
-          unc[#unc + 1] = res
-        end
-        if res.inverted then notes[#notes + 1] = "inverted polarity"; inv[#inv + 1] = res end
-        if res.drift ~= 0 then notes[#notes + 1] = "drift " .. drift_text(res); dri[#dri + 1] = res end
-        if #notes > 0 then s = s .. " (" .. table.concat(notes, ", ") .. ")" end
-        res.move = not res.uncertain
-      end
-      lines[#lines + 1] = s
-    end
-    local go = r.ShowMessageBox(
-      "Reference: " .. item_label(ref) .. "\n\nOffsets found:\n" ..
-      table.concat(lines, "\n") .. "\n\nContinue?", TITLE, 1)
-    if go ~= 1 then return end
-
-    local function names(list)
-      local t = {}
-      for _, res in ipairs(list) do t[#t + 1] = "- " .. res.label end
-      return table.concat(t, "\n")
-    end
-    if #unc > 0 then
-      local yes = r.ShowMessageBox(
-        "The result is uncertain for:\n" .. names(unc) .. "\n\nMove these items too?", TITLE, 4) == 6
-      for _, res in ipairs(unc) do res.move = yes end
-    end
-    local inv_m, dri_m = {}, {}
-    for _, res in ipairs(inv) do if res.move then inv_m[#inv_m + 1] = res end end
-    for _, res in ipairs(dri) do if res.move then dri_m[#dri_m + 1] = res end end
-    if #inv_m > 0 then
-      local yes = r.ShowMessageBox(
-        "Inverted polarity compared with the reference:\n" .. names(inv_m) ..
-        "\n\nInvert the polarity of these items?", TITLE, 4) == 6
-      for _, res in ipairs(inv_m) do res.invert = yes end
-    end
-    if #dri_m > 0 then
-      local yes = r.ShowMessageBox(
-        "Clock drift compared with the reference:\n" .. names(dri_m) ..
-        "\n\nCorrect it by changing the playback rate of these items?\n" ..
-        "(Pure resampling: pitch is not preserved, so no stretching artefacts.\n" ..
-        "At these rates the pitch change is inaudible.)", TITLE, 4) == 6
-      for _, res in ipairs(dri_m) do res.fix_drift = yes end
-    end
-  end
-
-  -- New positions; refuse to start before the project start
-  local moved = {}
-  for _, res in ipairs(results) do
-    if res.move then
-      local off = res.fix_drift and res.drift_offset or res.offset
-      res.newpos = posA + off
-      if res.newpos < 0 then
-        msg(res.label .. " would start before the beginning of the project (" ..
-            fmt_s(res.newpos) .. "). Move all items to the right and run the script again.")
+  local posA = r.GetMediaItemInfo_Value(A.item, "D_POSITION")
+  local todo = {}
+  for i, row in ipairs(ui.rows) do
+    if i ~= ui.ref and row.include and row.res and not row.res.skip and not row.applied then
+      if not valid(row.item) then
+        ui.status = "An item of the list no longer exists: press Refresh list."
         return
       end
-      moved[#moved + 1] = res
+      local res = row.res
+      local fix = ui.opt_drift and res.drift_state == "steady"
+      local newpos = posA + (fix and res.drift_offset or res.offset)
+      if newpos < 0 then
+        ui.status = row.label .. " would start before the project start: move the items to the right and calculate again."
+        return
+      end
+      todo[#todo + 1] = { row = row, newpos = newpos, fix = fix, invert = ui.opt_polarity and res.inverted }
     end
   end
-  if #moved == 0 then return end
-
-  -- Apply
+  if #todo == 0 then
+    ui.status = "No row is checked."
+    return
+  end
   r.Undo_BeginBlock()
   r.PreventUIRefresh(1)
-  for _, res in ipairs(moved) do
-    local it, take = res.item, res.take
-    res.oldpos = r.GetMediaItemInfo_Value(it, "D_POSITION")
-    r.SetMediaItemInfo_Value(it, "D_POSITION", res.newpos)
-    if res.fix_drift then
+  for _, t in ipairs(todo) do
+    local it = t.row.item
+    local take = r.GetActiveTake(it)
+    r.SetMediaItemInfo_Value(it, "D_POSITION", t.newpos)
+    if t.fix then
       local rate = r.GetMediaItemTakeInfo_Value(take, "D_PLAYRATE")
       r.SetMediaItemTakeInfo_Value(take, "B_PPITCH", 0)
-      r.SetMediaItemTakeInfo_Value(take, "D_PLAYRATE", rate / (1 + res.drift))
-      r.SetMediaItemInfo_Value(it, "D_LENGTH", res.len * (1 + res.drift))
+      r.SetMediaItemTakeInfo_Value(take, "D_PLAYRATE", rate / (1 + t.row.res.drift))
+      r.SetMediaItemInfo_Value(it, "D_LENGTH", t.row.res.len * (1 + t.row.res.drift))
     end
-    if res.invert then
+    if t.invert then
       local vol = r.GetMediaItemTakeInfo_Value(take, "D_VOL")
       r.SetMediaItemTakeInfo_Value(take, "D_VOL", -vol)
     end
+    t.row.applied = true
+    t.row.include = false
   end
   r.PreventUIRefresh(-1)
   r.UpdateArrange()
-  local label
-  if #moved == 1 then
-    label = "Spectral Align: item moved by " .. fmt_s(moved[1].newpos - moved[1].oldpos)
-  else
-    label = string.format("Spectral Align: %d items aligned", #moved)
+  r.Undo_EndBlock(string.format("Spectral Align: %d item%s aligned", #todo, #todo == 1 and "" or "s"), -1)
+  ui.status = string.format("%d item%s aligned (one undo step).", #todo, #todo == 1 and "" or "s")
+end
+
+------------------------------------------------------------------------
+-- Drawing
+
+local S = 1                                  -- HiDPI scale
+local COL = {
+  bg     = { 0.80, 0.80, 0.81 },
+  panel  = { 0.93, 0.93, 0.93 },
+  header = { 0.87, 0.87, 0.88 },
+  refrow = { 1.00, 1.00, 1.00 },
+  grid   = { 0.74, 0.74, 0.75 },
+  text   = { 0.10, 0.10, 0.10 },
+  dim    = { 0.45, 0.45, 0.45 },
+  ok     = { 0.10, 0.45, 0.20 },
+  warn   = { 0.70, 0.38, 0.00 },
+  button = { 0.97, 0.97, 0.97 },
+  press  = { 0.85, 0.88, 0.95 },
+}
+
+local function setc(c, a) gfx.set(c[1], c[2], c[3], a or 1) end
+
+local function rect(x, y, w, h, c, fill)
+  setc(c)
+  gfx.rect(x, y, w, h, fill == false and 0 or 1)
+end
+
+local function fit(str, w)
+  if gfx.measurestr(str) <= w then return str end
+  while #str > 1 and gfx.measurestr(str .. "...") > w do
+    str = str:sub(1, -2)
   end
-  r.Undo_EndBlock(label, -1)
+  return str .. "..."
+end
+
+local function text(str, x, y, w, h, c, align)
+  setc(c or COL.text)
+  str = fit(str, w)
+  local tw, th = gfx.measurestr(str)
+  if align == "right" then gfx.x = x + w - tw
+  elseif align == "center" then gfx.x = x + (w - tw) / 2
+  else gfx.x = x end
+  gfx.y = y + (h - th) / 2
+  gfx.drawstr(str)
+end
+
+local function hot(name, x, y, w, h, data)
+  ui.hot[#ui.hot + 1] = { name = name, x = x, y = y, w = w, h = h, data = data }
+end
+
+local function checkbox(name, x, y, label, on, enabled, data)
+  local b = math.floor(14 * S)
+  local yy = y + (math.floor(22 * S) - b) // 2
+  rect(x, yy, b, b, enabled == false and COL.header or COL.button)
+  rect(x, yy, b, b, COL.dim, false)
+  if on then
+    setc(enabled == false and COL.dim or COL.text)
+    gfx.line(x + 3 * S, yy + b / 2, x + b / 2 - 1, yy + b - 4 * S)
+    gfx.line(x + b / 2 - 1, yy + b - 4 * S, x + b - 3 * S, yy + 3 * S)
+    gfx.line(x + 3 * S, yy + b / 2 + 1, x + b / 2 - 1, yy + b - 3 * S)
+    gfx.line(x + b / 2 - 1, yy + b - 3 * S, x + b - 3 * S, yy + 4 * S)
+  end
+  local w = b
+  if label then
+    local lw = gfx.measurestr(label)
+    text(label, x + b + 6 * S, y, lw + 2, 22 * S, enabled == false and COL.dim or COL.text)
+    w = b + 6 * S + lw
+  end
+  if enabled ~= false then hot(name, x, y, w, 22 * S, data) end
+  return w
+end
+
+local function button(name, x, y, w, label, enabled)
+  local h = math.floor(26 * S)
+  rect(x, y, w, h, enabled and COL.button or COL.header)
+  rect(x, y, w, h, COL.grid, false)
+  text(label, x, y, w, h, enabled and COL.text or COL.dim, "center")
+  if enabled then hot(name, x, y, w, h) end
+end
+
+local function drift_text(res)
+  local st = res.drift_state
+  if st == "steady" then
+    return string.format("%s (%.1f ppm)", fmt_ms(math.abs(res.drift * res.len)), res.drift * 1e6)
+  elseif st == "irregular" and res.spread then
+    return "irregular, " .. fmt_ms(res.spread)
+  end
+  return st or ""
+end
+
+local function result_text(i, row)
+  if i == ui.ref then return "", COL.dim end
+  if row.applied then return "Applied", COL.ok end
+  local res = row.res
+  if not res then return "", COL.dim end
+  if res.skip then return "Skipped: " .. res.skip, COL.dim end
+  if res.uncertain then return "Uncertain: " .. table.concat(res.why, "; "), COL.warn end
+  local notes = {}
+  if res.inverted then notes[#notes + 1] = ui.opt_polarity and "polarity inverted" or "polarity left inverted" end
+  if res.drift_state == "steady" then notes[#notes + 1] = ui.opt_drift and "drift corrected" or "drift left, aligned at the middle" end
+  if res.drift_state == "irregular" then notes[#notes + 1] = "sources at different distances?" end
+  local s = "OK"
+  if #notes > 0 then s = s .. ": " .. table.concat(notes, ", ") end
+  return s, COL.ok
+end
+
+local function draw()
+  ui.hot = {}
+  local W, H = gfx.w, gfx.h
+  local pad = math.floor(10 * S)
+  rect(0, 0, W, H, COL.bg)
+
+  -- options
+  local y = pad
+  local x = pad
+  x = x + checkbox("opt_polarity", x, y, "Correct polarity", ui.opt_polarity) + 24 * S
+  x = x + checkbox("opt_drift", x, y, "Correct clock drift (playback rate)", ui.opt_drift) + 24 * S
+  local mo = ui.max_offset > 0 and string.format("%g s", ui.max_offset) or "no limit"
+  local lab = "Max offset:"
+  local bw = math.floor(90 * S)
+  local lw = gfx.measurestr(lab)
+  text(lab, W - pad - bw - lw - 8 * S, y, lw + 2, 22 * S)
+  rect(W - pad - bw, y, bw, 22 * S, COL.button)
+  rect(W - pad - bw, y, bw, 22 * S, COL.grid, false)
+  text(mo, W - pad - bw + 6 * S, y, bw - 12 * S, 22 * S)
+  if not ui.job then hot("max_offset", W - pad - bw, y, bw, 22 * S) end
+
+  -- table
+  local ty = y + 34 * S
+  local th = H - ty - 72 * S
+  local rh = math.floor(22 * S)
+  rect(pad, ty, W - 2 * pad, th, COL.panel)
+  local cols = {
+    { key = "chk",  w = 26 },
+    { key = "role", w = 84,  title = "Role" },
+    { key = "item", w = 0,   title = "Item (track: take)", flex = 1 },
+    { key = "pos",  w = 100, title = "Position", align = "right" },
+    { key = "off",  w = 96,  title = "Offset", align = "right" },
+    { key = "conf", w = 52,  title = "Conf.", align = "right" },
+    { key = "corr", w = 52,  title = "Corr.", align = "right" },
+    { key = "pol",  w = 72,  title = "Polarity" },
+    { key = "dri",  w = 165, title = "Drift" },
+    { key = "res",  w = 0,   title = "Result", flex = 1.6 },
+  }
+  local fixed = 0
+  local flex = 0
+  for _, c in ipairs(cols) do fixed = fixed + c.w * S; flex = flex + (c.flex or 0) end
+  local free = math.max(0, (W - 2 * pad) - fixed)
+  local cx = pad
+  for _, c in ipairs(cols) do
+    c.x = cx
+    c.pw = c.w * S + (c.flex and math.max(60 * S, free * c.flex / flex) or 0)
+    cx = cx + c.pw
+  end
+  -- header
+  rect(pad, ty, W - 2 * pad, rh, COL.header)
+  for _, c in ipairs(cols) do
+    if c.title then text(c.title, c.x + 6 * S, ty, c.pw - 12 * S, rh, COL.text, c.align) end
+    setc(COL.grid)
+    gfx.line(c.x, ty, c.x, ty + th - 1)
+  end
+  -- rows
+  local visible = math.max(1, math.floor((th - rh) / rh))
+  ui.scroll = math.max(0, math.min(ui.scroll, #ui.rows - visible))
+  local hover_row
+  for vi = 1, math.min(visible, #ui.rows - ui.scroll) do
+    local i = vi + ui.scroll
+    local row = ui.rows[i]
+    local ry = ty + vi * rh
+    if i == ui.ref then rect(pad + 1, ry, W - 2 * pad - 2, rh, COL.refrow) end
+    setc(COL.grid)
+    gfx.line(pad, ry + rh, W - pad - 1, ry + rh)
+    if gfx.mouse_y >= ry and gfx.mouse_y < ry + rh and gfx.mouse_x > pad and gfx.mouse_x < W - pad then
+      hover_row = i
+    end
+    local res = row.res
+    for _, c in ipairs(cols) do
+      local tx, tw = c.x + 6 * S, c.pw - 12 * S
+      local k = c.key
+      if k == "chk" then
+        if i ~= ui.ref and res and not res.skip and not row.applied then
+          checkbox("row_include", c.x + 6 * S, ry, nil, row.include, not ui.job, i)
+        end
+      elseif k == "role" then
+        text(i == ui.ref and "Reference" or "Align", tx, ry, tw, rh, i == ui.ref and COL.text or COL.dim)
+        if not ui.job and i ~= ui.ref then hot("set_ref", c.x, ry, c.pw, rh, i) end
+      elseif k == "item" then
+        text(row.label, tx, ry, tw, rh)
+      elseif k == "pos" then
+        local p = valid(row.item) and r.GetMediaItemInfo_Value(row.item, "D_POSITION") or 0
+        text(r.format_timestr_pos(p, "", -1), tx, ry, tw, rh, COL.text, "right")
+      elseif i ~= ui.ref and res and not res.skip then
+        if k == "off" then
+          text(fmt_s(res.offset), tx, ry, tw, rh, COL.text, "right")
+        elseif k == "conf" then
+          text(res.conf == math.huge and "high" or string.format("%.2f", res.conf), tx, ry, tw, rh, COL.text, "right")
+        elseif k == "corr" then
+          text(string.format("%.2f", res.corr), tx, ry, tw, rh, COL.text, "right")
+        elseif k == "pol" then
+          text(res.inverted and "inverted" or "normal", tx, ry, tw, rh, res.inverted and COL.warn or COL.text)
+        elseif k == "dri" then
+          text(drift_text(res), tx, ry, tw, rh, res.drift_state == "steady" and COL.warn or COL.text)
+        end
+      end
+      if k == "res" then
+        local s, col = result_text(i, row)
+        text(s, tx, ry, tw, rh, col)
+      end
+    end
+  end
+  rect(pad, ty, W - 2 * pad, th, COL.grid, false)
+  if #ui.rows > visible then hot("scroll", pad, ty, W - 2 * pad, th) end
+
+  -- hint line: full result of the row under the mouse, otherwise the status
+  local hy = ty + th + 6 * S
+  local hint = ui.status
+  if hover_row and not ui.job then
+    local s = result_text(hover_row, ui.rows[hover_row])
+    if s ~= "" then hint = ui.rows[hover_row].label .. ": " .. s end
+  end
+  text(hint, pad, hy, W - 2 * pad, 20 * S, COL.text)
+
+  -- buttons
+  local by = H - pad - 26 * S
+  local bwid = math.floor(110 * S)
+  button("refresh", pad, by, bwid, "Refresh list", not ui.job)
+  button("apply", W - pad - bwid, by, bwid, "Apply", not ui.job)
+  button("calculate", W - pad - 2 * bwid - 10 * S, by, bwid, "Calculate", not ui.job and #ui.rows >= 2)
+end
+
+------------------------------------------------------------------------
+-- Mouse and main loop
+
+local function click(h)
+  local n = h.name
+  if n == "opt_polarity" then
+    ui.opt_polarity = not ui.opt_polarity
+    r.SetExtState(EXT, "polarity", ui.opt_polarity and "1" or "0", true)
+  elseif n == "opt_drift" then
+    ui.opt_drift = not ui.opt_drift
+    r.SetExtState(EXT, "drift", ui.opt_drift and "1" or "0", true)
+  elseif n == "max_offset" then
+    local ok, v = r.GetUserInputs(TITLE, 1, "Max offset in seconds (0 = no limit):", tostring(ui.max_offset))
+    v = tonumber(ok and v or "")
+    if v and v >= 0 and v ~= ui.max_offset then
+      ui.max_offset = v
+      clear_results()
+      ui.status = "Max offset changed: press Calculate."
+    end
+  elseif n == "set_ref" then
+    ui.ref = h.data
+    clear_results()
+    ui.status = "Reference: " .. ui.rows[ui.ref].label .. ". Press Calculate."
+  elseif n == "row_include" then
+    local row = ui.rows[h.data]
+    row.include = not row.include
+  elseif n == "refresh" then
+    load_selection()
+  elseif n == "calculate" then
+    start_job()
+  elseif n == "apply" then
+    apply()
+  end
+end
+
+local function handle_mouse()
+  local cap = gfx.mouse_cap
+  local down = cap & 1 == 1 and ui.prev_cap & 1 == 0
+  ui.prev_cap = cap
+  if gfx.mouse_wheel ~= 0 then
+    ui.scroll = ui.scroll + (gfx.mouse_wheel > 0 and -1 or 1)
+    gfx.mouse_wheel = 0
+  end
+  if not down then return end
+  local mx, my = gfx.mouse_x, gfx.mouse_y
+  for k = #ui.hot, 1, -1 do                 -- last drawn wins
+    local h = ui.hot[k]
+    if h.name ~= "scroll" and mx >= h.x and mx < h.x + h.w and my >= h.y and my < h.y + h.h then
+      click(h)
+      return
+    end
+  end
+end
+
+local function set_font()
+  gfx.setfont(1, "Arial", math.floor(14 * S))
+end
+
+local function loop()
+  local ch = gfx.getchar()
+  if ch < 0 or ch == 27 then
+    local _, x, y, w, h = gfx.dock(-1, 0, 0, 0, 0)
+    r.SetExtState(EXT, "win", string.format("%d %d %d %d", x, y, w, h), true)
+    gfx.quit()
+    return
+  end
+  if (gfx.ext_retina or 1) ~= S then
+    S = gfx.ext_retina or 1
+    set_font()
+  end
+  if ui.job then
+    draw()
+    gfx.update()
+    run_job_step()
+    ui.prev_cap = gfx.mouse_cap            -- clicks during the analysis are ignored
+  else
+    handle_mouse()
+  end
+  draw()
+  gfx.update()
+  r.defer(loop)
+end
+
+local function main()
+  load_selection()
+  local w, h, x, y = 1160, 340, nil, nil
+  local saved = r.GetExtState(EXT, "win")
+  if saved ~= "" then
+    local a, b, c, d = saved:match("(-?%d+) (-?%d+) (%d+) (%d+)")
+    if a then x, y, w, h = tonumber(a), tonumber(b), tonumber(c), tonumber(d) end
+  end
+  if not x then
+    local mx, my = r.GetMousePosition()
+    x, y = mx - w // 2, my - h // 2
+  end
+  gfx.ext_retina = 1
+  gfx.init(TITLE, w, h, 0, x, y)
+  S = gfx.ext_retina or 1
+  set_font()
+  if rawget(_G, "SPECTRAL_ALIGN_TEST") then
+    SPECTRAL_ALIGN_TEST.ui = ui
+  end
+  loop()
 end
 
 main()
