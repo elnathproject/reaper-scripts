@@ -136,11 +136,15 @@ If nothing happens, check in this order:
 
 ## A related setting: trimming several items at once
 
-Dragging the edge of a selected item moves the edges of **all** selected items: that is REAPER's default ("Move edge (relative edge edit)"). To trim only the item under the mouse, hold Ctrl while dragging ("Move edge ignoring selection/grouping"). To make this the default:
+Dragging the edge of a selected item moves the edges of **all** selected items: that is REAPER's default ("Move edge (relative edge edit)"). To trim only the item under the mouse, hold the modifier key while dragging ("Move edge ignoring selection/grouping"): **Cmd** on macOS, **Ctrl** on Windows and Linux. To make this the default:
 
-1. Open **Preferences › Editing Behavior › Mouse Modifiers**.
+1. Open the preferences (Cmd+, on macOS, from the **REAPER** menu; Ctrl+P on Windows and Linux, from the **Options** menu) and go to **Editing Behavior › Mouse Modifiers**.
 2. Choose the context **Media item edge**, **left drag**.
-3. Set **Default action** to **Move edge ignoring selection/grouping**, and assign the previous behaviour to a modifier key so you still have it when you need it.
+3. Double-click the **Default** row (or right-click it) and choose **Move edge ignoring selection/grouping**.
+4. Assign the previous behaviour, **Move edge (relative edge edit)**, to the row of the modifier key (Cmd on macOS, Ctrl on Windows and Linux), so that the two actions swap places and you still have it when you need it.
+5. Click **OK**.
+
+From then on, a plain drag on an item edge trims only that item; modifier + drag moves the edges of all selected items, as before. The new default also ignores item grouping: grouped items no longer follow the edge you drag unless you hold the modifier key.
 
 ## Compatibility
 
