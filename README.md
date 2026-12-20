@@ -53,19 +53,86 @@ Keeping scripts in `Scripts` is a convention, not a requirement: REAPER can load
 
 In the action list, select the script and click **Add…** under "Shortcuts for selected action", then press the key. If the key is already used, REAPER asks whether to replace the existing assignment.
 
-### 6. Optional: start a script when REAPER opens
+### 6. Optional: start a script automatically when REAPER opens
 
-Scripts that run in the background (MultiSelectionIndicator, SelectedItemsCounter) can start automatically:
+Some scripts run in the background and do their job only while they are running: MultiSelectionIndicator and SelectedItemsCounter. If you don't start them automatically, you have to run them from the action list every time you open REAPER.
 
-1. In the action list, right-click the script and choose **Copy selected action command ID**. The ID looks like `_RS` followed by a long string of characters.
-2. In the `Scripts` folder, create a plain text file named `__startup.lua` (two underscores), or open it if it already exists.
-3. Add one line per script, pasting the ID between the quotes:
+REAPER has a built-in way to do this. Every time it opens, it looks in the `Scripts` folder for a file named exactly **`__startup.lua`** and runs it. You only need to put in that file one line for each script you want to start.
 
-   ```lua
-   reaper.Main_OnCommand(reaper.NamedCommandLookup("_RSxxxxxxxxxxxxxxxx"), 0)
-   ```
+#### Step A. Copy the script's command ID
 
-4. Restart REAPER. It runs `__startup.lua` every time it opens.
+1. Open **Actions › Show action list…**.
+2. Type part of the script name in the **Filter** box, for example `MultiSelection`.
+3. **Right-click** the script and choose **Copy selected action command ID**.
+
+The ID is now in the clipboard. It is a long code that starts with `_RS`, for example `_RS7f3a9c…`. REAPER computes it from the script's file name and folder, so it stays the same as long as you don't rename or move the file.
+
+#### Step B. Prepare the line to add
+
+This is the line, with a placeholder in place of the ID:
+
+```lua
+reaper.Main_OnCommand(reaper.NamedCommandLookup("_RSxxxxxxxxxxxxxxxx"), 0)
+```
+
+Replace `_RSxxxxxxxxxxxxxxxx` with the ID you copied, keeping the quotes. Nothing else in the line changes. If the copied ID doesn't start with an underscore, add one in front of `RS`.
+
+To start two scripts, write two lines, one per ID:
+
+```lua
+reaper.Main_OnCommand(reaper.NamedCommandLookup("_RS1111111111111111"), 0)
+reaper.Main_OnCommand(reaper.NamedCommandLookup("_RS2222222222222222"), 0)
+```
+
+#### Step C. Put the line in `__startup.lua`
+
+First check whether the file already exists: choose **Options › Show REAPER resource path in explorer/finder…** and open the `Scripts` folder.
+
+- **If `__startup.lua` is already there**, open it with a text editor and add your line at the end, on a new line. Don't delete the lines already in it: other scripts or extensions may have put them there.
+- **If it isn't there**, create it as described below for your system.
+
+The file must be **plain text**, named exactly `__startup.lua`: two underscores at the start, the word `startup`, the extension `.lua`, nothing else.
+
+**macOS, with TextEdit**
+
+1. Open **TextEdit** and create a new document.
+2. Choose **Format › Make Plain Text** (Shift+Cmd+T). Don't skip this: by default TextEdit saves rich text (RTF), which REAPER can't read.
+3. Paste your line.
+4. Choose **File › Save**, go to the `Scripts` folder, type the name `__startup.lua` and save. If TextEdit asks which extension to use, choose **Use .lua**. If the save dialog shows the option "If no extension is provided, use .txt", untick it.
+5. In Finder, select the file and choose **File › Get Info**: under **Name & Extension** the name must be `__startup.lua`, not `__startup.lua.txt` or `__startup.lua.rtf`.
+
+**macOS, with Terminal (alternative)**
+
+This command adds the line at the end of `__startup.lua` and creates the file if it doesn't exist. Replace the ID before pressing Return:
+
+```sh
+printf '\nreaper.Main_OnCommand(reaper.NamedCommandLookup("_RSxxxxxxxxxxxxxxxx"), 0)\n' >> ~/Library/Application\ Support/REAPER/Scripts/__startup.lua
+```
+
+It uses `>>`, which appends: run it once per script and it never erases what the file already contains. The `\n` at the start puts the line on a new line even if the file doesn't end with one; an empty line in the file is harmless.
+
+**Windows, with Notepad**
+
+1. Open **Notepad** and paste your line.
+2. Choose **File › Save as**, go to the `Scripts` folder, set **Save as type** to **All files (\*.\*)** and type the name `__startup.lua`. With the default type, Notepad saves `__startup.lua.txt`.
+3. In File Explorer, turn on **View › File name extensions** to check that the name is `__startup.lua`.
+
+**Linux**
+
+Create `~/.config/REAPER/Scripts/__startup.lua` with any text editor (gedit, Kate, nano…) and paste your line.
+
+#### Step D. Check that it works
+
+1. Quit REAPER and open it again.
+2. Test the script. For MultiSelectionIndicator, select two items: the toolbar button lights up. For SelectedItemsCounter, the counter window appears.
+
+If nothing happens, check in this order:
+
+- **The file name.** It must be `__startup.lua`, with two underscores and no hidden `.txt` or `.rtf` extension.
+- **The folder.** The file must be directly in `Scripts`, not in a subfolder.
+- **The ID.** It must match the one in the action list exactly, quotes included. Copy it again and compare.
+- **The file content.** Open it: if you see formatting codes such as `{\rtf1`, the file was saved as rich text. Recreate it as plain text.
+- **The script file.** If you renamed or moved the `.lua` file after loading it, its ID changed: load it again (step 3), copy the new ID and update the line.
 
 ## A related setting: trimming several items at once
 

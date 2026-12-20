@@ -9,7 +9,7 @@ The window can be docked anywhere in REAPER's dockers. Script windows have no do
 1. Follow the general steps in the [main README](../README.md#installation) to copy `SelectedItemsCounter.lua` into the `Scripts` folder and load it in the action list.
 2. Run it. On first run it opens in docker 1, usually at the bottom of the main window.
 3. Right-click the counter to move it to another docker or make it a floating window.
-4. Optionally add it to a toolbar (step 4 of the general instructions): the button opens the counter and stays lit while the counter is open. Or start it automatically when REAPER opens, with `__startup.lua` (step 6).
+4. Optionally add it to a toolbar (step 4 of the general instructions): the button opens the counter and stays lit while the counter is open. Or start it automatically when REAPER opens, with `__startup.lua`: see [step 6 of the general instructions](../README.md#6-optional-start-a-script-automatically-when-reaper-opens).
 
 ## Placing the counter
 
